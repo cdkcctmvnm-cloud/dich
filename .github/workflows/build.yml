@@ -1,0 +1,196 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Tao ma nguon
+        run: |
+          mkdir -p app/src/main/java/vn/dich app/src/main/assets
+          cat > settings.gradle << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle << 'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'vn.dich'
+            compileSdk 34
+            defaultConfig { applicationId 'vn.dich'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies {
+            implementation 'net.java.dev.jna:jna:5.13.0@aar'
+            implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+            implementation 'com.google.mlkit:translate:17.0.3'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Dich Bong Bong">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Bubble" android:foregroundServiceType="mediaProjection"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/vn/dich/Main.java << 'EOF'
+          package vn.dich;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          public class Main extends Activity {
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(1); l.setGravity(17);
+              Button start = new Button(this); start.setText("BẮT ĐẦU DỊCH");
+              Button stop = new Button(this); stop.setText("DỪNG");
+              l.addView(start); l.addView(stop); setContentView(l);
+              requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"}, 1);
+              start.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this)) {
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                } else if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                  Toast.makeText(this, "Hãy cấp quyền ghi âm trong Cài đặt", 1).show();
+                } else {
+                  startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 2);
+                }
+              });
+              stop.setOnClickListener(v -> stopService(new Intent(this, Bubble.class)));
+            }
+            protected void onActivityResult(int q, int r, Intent data) {
+              if (q == 2 && r == RESULT_OK) {
+                startForegroundService(new Intent(this, Bubble.class).putExtra("code", r).putExtra("data", data));
+                moveTaskToBack(true);
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/vn/dich/Bubble.java << 'EOF'
+          package vn.dich;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.TextView;
+          import com.google.mlkit.nl.translate.*;
+          import org.json.JSONObject;
+          import org.vosk.*;
+          import org.vosk.android.StorageService;
+          public class Bubble extends Service {
+            TextView view; WindowManager wm; MediaProjection mp; AudioRecord rec;
+            Translator tr; volatile boolean run; boolean started;
+            final Handler ui = new Handler(Looper.getMainLooper());
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int f, int id) {
+              if (started || i == null) return START_NOT_STICKY;
+              started = true; run = true;
+              getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("d", "Dich", 2));
+              startForeground(1, new Notification.Builder(this, "d").setContentTitle("Đang dịch").setSmallIcon(android.R.drawable.ic_btn_speak_now).build(), 32);
+              mp = getSystemService(MediaProjectionManager.class).getMediaProjection(i.getIntExtra("code", 0), (Intent) i.getParcelableExtra("data"));
+              bubble();
+              tr = Translation.getClient(new TranslatorOptions.Builder().setSourceLanguage("en").setTargetLanguage("vi").build());
+              view.setText("Đang tải gói dịch (cần mạng lần đầu)...");
+              tr.downloadModelIfNeeded().addOnSuccessListener(x -> {
+                if (!run) return;
+                StorageService.unpack(this, "model-en-us", "model", this::listen, e -> view.setText("Lỗi mô hình: " + e.getMessage()));
+              }).addOnFailureListener(e -> view.setText("Không tải được gói dịch: " + e.getMessage()));
+              return START_NOT_STICKY;
+            }
+            void bubble() {
+              wm = getSystemService(WindowManager.class);
+              view = new TextView(this);
+              view.setTextColor(-1); view.setTextSize(17); view.setPadding(36, 24, 36, 24);
+              GradientDrawable g = new GradientDrawable(); g.setColor(0xDD111111); g.setCornerRadius(40);
+              view.setBackground(g);
+              int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.92);
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, -3);
+              p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL; p.y = 150;
+              view.setOnTouchListener(new View.OnTouchListener() {
+                float y0; int p0;
+                public boolean onTouch(View v, MotionEvent e) {
+                  if (e.getAction() == 0) { y0 = e.getRawY(); p0 = p.y; }
+                  if (e.getAction() == 2) { p.y = p0 + (int) (e.getRawY() - y0); wm.updateViewLayout(view, p); }
+                  return true;
+                }
+              });
+              wm.addView(view, p);
+            }
+            void listen(Model model) {
+              if (!run) return;
+              try {
+                AudioPlaybackCaptureConfiguration c = new AudioPlaybackCaptureConfiguration.Builder(mp)
+                  .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                  .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                  .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build();
+                rec = new AudioRecord.Builder().setAudioPlaybackCaptureConfig(c)
+                  .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                  .setBufferSizeInBytes(32000).build();
+                rec.startRecording();
+              } catch (Exception e) { view.setText("Lỗi thu âm: " + e.getMessage()); return; }
+              view.setText("Đang nghe...");
+              new Thread(() -> {
+                try (Recognizer r = new Recognizer(model, 16000f)) {
+                  short[] buf = new short[4000]; long last = 0;
+                  while (run) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n <= 0) continue;
+                    if (r.acceptWaveForm(buf, n)) show(new JSONObject(r.getResult()).optString("text"));
+                    else if (System.currentTimeMillis() - last > 1200) {
+                      last = System.currentTimeMillis();
+                      show(new JSONObject(r.getPartialResult()).optString("partial"));
+                    }
+                  }
+                } catch (Exception e) { ui.post(() -> { if (run) view.setText("Lỗi: " + e.getMessage()); }); }
+              }).start();
+            }
+            void show(String en) {
+              if (en.isEmpty()) return;
+              ui.post(() -> { if (run) tr.translate(en).addOnSuccessListener(vi -> view.setText(vi)); });
+            }
+            public void onDestroy() {
+              run = false;
+              if (rec != null) rec.stop();
+              if (mp != null) mp.stop();
+              if (tr != null) tr.close();
+              if (view != null) wm.removeView(view);
+            }
+          }
+          EOF
+      - name: Tai mo hinh giong noi tieng Anh
+        run: |
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          date +%s > app/src/main/assets/model-en-us/uuid
+      - name: Dong goi APK
+        run: gradle assembleDebug --no-daemon
+      - name: Dang APK de tai ve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "$GITHUB_REPOSITORY" --title "APK v${{ github.run_number }}" --notes "Tai file app-debug.apk"
